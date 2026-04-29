@@ -9,6 +9,11 @@ export interface User {
   role: string;
   email: string;
   address: string;
+  is_approved: number;
+  is_admin: number;
+  capacity?: number;
+  vehicle_type?: string;
+  operating_hours?: string;
 }
 
 interface AuthContextType {

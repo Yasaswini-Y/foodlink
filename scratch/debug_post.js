@@ -23,7 +23,7 @@ try {
 
     const insertDonation = db.prepare(`
       INSERT INTO donations (
-        donor_id, category, food_type, description, quantity_lbs, expiry_time, 
+        donor_id, category, food_type, description, quantity_kg, expiry_time, 
         pickup_address, pickup_lat, pickup_lng, food_image_url, 
         allergens, is_veg, prep_type, storage_type, safety_confirmed, details
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

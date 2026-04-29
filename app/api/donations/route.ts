@@ -6,15 +6,32 @@ import path from 'path';
 export async function GET(request: Request) {
   try {
     initDb();
+    
+    // Auto-expiry check: Mark food donations as Expired if they passed expiry_time
+    const now = new Date().toISOString();
+    db.prepare(`
+      UPDATE donations 
+      SET status = 'Expired' 
+      WHERE category = 'Food' 
+        AND status IN ('Pending', 'Accepted', 'In Transit', 'In Progress') 
+        AND expiry_time < ?
+    `).run(now);
+
     const { searchParams } = new URL(request.url);
     const categoryFilter = searchParams.get('category');
     
     let query = `
       SELECT 
         d.*,
-        u.name as donor_name, u.contact as donor_contact
+        u.name as donor_name, u.contact as donor_contact,
+        a.receiver_id, a.volunteer_id,
+        ur.name as receiver_name, ur.address as receiver_address, ur.lat as receiver_lat, ur.lng as receiver_lng,
+        uv.name as volunteer_name, uv.contact as volunteer_contact, uv.lat as volunteer_lat, uv.lng as volunteer_lng
       FROM donations d
       JOIN users u ON d.donor_id = u.id
+      LEFT JOIN assignments a ON d.id = a.donation_id
+      LEFT JOIN users ur ON a.receiver_id = ur.id
+      LEFT JOIN users uv ON a.volunteer_id = uv.id
     `;
     
     let params: any[] = [];
@@ -41,7 +58,7 @@ export async function POST(request: Request) {
     const category = formData.get('category') as string || 'Food';
     const food_type = formData.get('food_type') as string;
     const description = formData.get('description') as string;
-    const quantity_lbs = formData.get('quantity') as string;
+    const quantity_kg = formData.get('quantity') as string;
     const expiry_time = formData.get('expiry') as string;
     const pickup_address = formData.get('pickup_address') as string;
     const allergens = formData.get('allergens') as string;
@@ -96,7 +113,7 @@ export async function POST(request: Request) {
 
     const insertDonation = db.prepare(`
       INSERT INTO donations (
-        donor_id, category, food_type, description, quantity_lbs, expiry_time, 
+        donor_id, category, food_type, description, quantity_kg, expiry_time, 
         pickup_address, pickup_lat, pickup_lng, food_image_url, 
         allergens, is_veg, prep_type, storage_type, safety_confirmed, details
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

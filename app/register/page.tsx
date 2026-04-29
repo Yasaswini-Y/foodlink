@@ -20,6 +20,50 @@ export default function RegisterPage() {
   const router = useRouter();
   const { refreshUser } = useAuth();
   
+  const [suggestions, setSuggestions] = useState<any[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchTimeout, setSearchTimeout] = useState<NodeJS.Timeout | null>(null);
+
+  const searchLocation = async (query: string) => {
+    if (query.length < 3) {
+      setSuggestions([]);
+      return;
+    }
+
+    setIsSearching(true);
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=5`, {
+        headers: {
+          'User-Agent': 'FoodLink-App'
+        }
+      });
+      const data = await res.json();
+      setSuggestions(data);
+    } catch (err) {
+      console.error("Location search failed", err);
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  const handleAddressChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const value = e.target.value;
+    setFormData({ ...formData, address: value });
+
+    if (searchTimeout) clearTimeout(searchTimeout);
+    
+    const timeout = setTimeout(() => {
+      searchLocation(value);
+    }, 500);
+    
+    setSearchTimeout(timeout);
+  };
+
+  const selectSuggestion = (suggestion: any) => {
+    setFormData({ ...formData, address: suggestion.display_name });
+    setSuggestions([]);
+  };
+  
   const requiresProof = formData.role === "NGO" || formData.role === "Donor";
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -149,14 +193,35 @@ export default function RegisterPage() {
 
           <div className="input-group">
             <label>Address / Location</label>
-            <input 
-              type="text" 
-              className="input"
-              value={formData.address} 
-              onChange={e => setFormData({...formData, address: e.target.value})} 
-              required 
-              placeholder="e.g. 123 Main St, New York"
-            />
+            <div className="autocomplete-container">
+              <input 
+                type="text" 
+                className="input"
+                value={formData.address} 
+                onChange={handleAddressChange} 
+                required 
+                placeholder="e.g. 123 Main St, New York"
+                autoComplete="off"
+              />
+              {isSearching && (
+                <div className="suggestions-list">
+                  <div className="loading-suggestions">Searching locations...</div>
+                </div>
+              )}
+              {!isSearching && suggestions.length > 0 && (
+                <div className="suggestions-list">
+                  {suggestions.map((s, i) => (
+                    <div 
+                      key={i} 
+                      className="suggestion-item"
+                      onClick={() => selectSuggestion(s)}
+                    >
+                      {s.display_name}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="input-group">

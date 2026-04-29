@@ -3,6 +3,16 @@
 import { useAuth } from "../context/AuthContext";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
+
+const MapComponent = dynamic(() => import("../components/MapComponent"), { 
+    ssr: false,
+    loading: () => <div style={{ height: '300px', background: '#f3f4f6', borderRadius: '1.25rem', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>Loading logistics map...</div>
+});
+
+import CountdownTimer from "../components/CountdownTimer";
+import { motion, AnimatePresence } from "framer-motion";
+import confetti from "canvas-confetti";
 
 const CATEGORIES = ["Food", "Clothes", "Money", "Medical Supplies", "Others"];
 
@@ -10,11 +20,80 @@ export default function DashboardPage() {
   const { user, loading } = useAuth();
   const router = useRouter();
   const [donations, setDonations] = useState<any[]>([]);
-  const [activeTab, setActiveTab] = useState<'Active' | 'History'>('Active');
+  const [activeTab, setActiveTab] = useState<'Active' | 'History' | 'Inventory'>('Active');
   const [selectedFilter, setSelectedFilter] = useState("All");
   const [formCategory, setFormCategory] = useState("Food");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [pickupAddress, setPickupAddress] = useState("");
+  const [suggestions, setSuggestions] = useState<any[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchTimeout, setSearchTimeout] = useState<NodeJS.Timeout | null>(null);
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [allUsers, setAllUsers] = useState<any[]>([]);
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [profileData, setProfileData] = useState({
+    operating_hours: { open: '09:00', close: '17:00' },
+    capacity: 20,
+    vehicle_type: 'Bicycle'
+  });
+
+  useEffect(() => {
+    if (user) {
+      setProfileData({
+        operating_hours: user.operating_hours ? JSON.parse(user.operating_hours) : { open: '09:00', close: '17:00' },
+        capacity: user.capacity || 20,
+        vehicle_type: user.vehicle_type || 'Bicycle'
+      });
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (user && !pickupAddress) {
+      setPickupAddress(user.address);
+    }
+  }, [user]);
+
+  const searchLocation = async (query: string) => {
+    if (query.length < 3) {
+      setSuggestions([]);
+      return;
+    }
+
+    setIsSearching(true);
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=5`, {
+        headers: {
+          'User-Agent': 'FoodLink-App'
+        }
+      });
+      const data = await res.json();
+      setSuggestions(data);
+    } catch (err) {
+      console.error("Location search failed", err);
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  const handleAddressChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const value = e.target.value;
+    setPickupAddress(value);
+
+    if (searchTimeout) clearTimeout(searchTimeout);
+    
+    const timeout = setTimeout(() => {
+      searchLocation(value);
+    }, 500);
+    
+    setSearchTimeout(timeout);
+  };
+
+  const selectSuggestion = (suggestion: any) => {
+    setPickupAddress(suggestion.display_name);
+    setSuggestions([]);
+  };
 
   const isGarbageInput = (text: string) => {
     if (!text || text.trim().length < 3) return true;
@@ -30,8 +109,58 @@ export default function DashboardPage() {
       router.push("/login");
     } else if (user) {
       fetchDonations();
+      fetchNotifications();
+      if (user.role === 'Admin') {
+        fetchAllUsers();
+        setActiveTab('Admin');
+      }
     }
   }, [loading, user, router, selectedFilter]);
+
+  // Polling for approval status if not approved
+  useEffect(() => {
+    if (user && !user.is_approved) {
+      const interval = setInterval(() => {
+        refreshUser();
+      }, 10000); // Check every 10s
+      return () => clearInterval(interval);
+    }
+  }, [user]);
+
+  const fetchAllUsers = async () => {
+    const res = await fetch('/api/admin/users');
+    const data = await res.json();
+    setAllUsers(data || []);
+  };
+
+  const fetchNotifications = async () => {
+    if (!user) return;
+    const res = await fetch(`/api/notifications?userId=${user.id}`);
+    const data = await res.json();
+    setNotifications(data || []);
+  };
+
+  const markNotificationRead = async (id: number) => {
+    await fetch('/api/notifications', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notificationId: id })
+    });
+    fetchNotifications();
+  };
+
+  const handleUpdateProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    await fetch('/api/auth/profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...profileData, userId: user.id })
+    });
+    // In a real app, you'd update the global user context here
+    setShowProfileModal(false);
+    alert("Profile updated!");
+  };
 
   const fetchDonations = async () => {
     const url = selectedFilter === "All" ? "/api/donations" : `/api/donations?category=${selectedFilter}`;
@@ -40,9 +169,36 @@ export default function DashboardPage() {
     setDonations(data || []);
   };
 
-  const activeDonations = donations.filter(d => ['Pending', 'Accepted', 'In Progress', 'In Transit'].includes(d.status));
-  const historyDonations = donations.filter(d => ['Delivered', 'Completed'].includes(d.status));
-  const displayedDonations = activeTab === 'Active' ? activeDonations : historyDonations;
+  const activeDonations = donations
+    .filter(d => {
+      if (activeTab !== 'Active') return false;
+      // For Volunteers: only show what they can pick up or are currently doing
+      if (user?.role === 'Volunteer') {
+        return ['Accepted', 'In Progress', 'In Transit'].includes(d.status);
+      }
+      // For NGOs: show pending items and items they need to 'Complete' (Delivered)
+      if (user?.role === 'NGO' || user?.role === 'Receiver') {
+        return ['Pending', 'Delivered'].includes(d.status);
+      }
+      // For Donors: show their pending/active items
+      return ['Pending', 'Accepted', 'In Progress', 'In Transit', 'Delivered'].includes(d.status);
+    })
+    .sort((a, b) => {
+      if (a.category === 'Food' && b.category === 'Food') {
+        return new Date(a.expiry_time).getTime() - new Date(b.expiry_time).getTime();
+      }
+      if (a.category === 'Food') return -1;
+      if (b.category === 'Food') return 1;
+      return 0;
+    });
+    
+  const historyDonations = donations.filter(d => d.status === 'Completed' || d.status === 'Expired' || d.status === 'Cancelled');
+  const inventoryDonations = donations.filter(d => d.status === 'Completed' && (d.receiver_id === user?.id || user?.role === 'Admin'));
+  
+  const displayedDonations = 
+    activeTab === 'Active' ? activeDonations : 
+    activeTab === 'History' ? historyDonations : 
+    inventoryDonations;
 
   const handleCreateDonation = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -171,26 +327,105 @@ export default function DashboardPage() {
               {user.role === 'NGO' || user.role === 'Receiver' ? 'NGO / Receiver' : user.role}
             </div>
             <div className="user-info">
+              <div className="notification-wrapper">
+                <button 
+                  className="notification-bell" 
+                  onClick={() => setShowNotifications(!showNotifications)}
+                >
+                  🔔
+                  {notifications.filter(n => !n.is_read).length > 0 && (
+                    <span className="notification-count">{notifications.filter(n => !n.is_read).length}</span>
+                  )}
+                </button>
+                <AnimatePresence>
+                  {showNotifications && (
+                    <motion.div 
+                      initial={{ opacity: 0, y: 10 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: 10 }}
+                      className="notification-dropdown"
+                    >
+                      <div className="dropdown-header">
+                        <h3>Notifications</h3>
+                      </div>
+                      <div className="dropdown-list">
+                        {notifications.length === 0 && <div className="p-4 text-center text-sm text-gray-500">No notifications</div>}
+                        {notifications.map(n => (
+                          <div 
+                            key={n.id} 
+                            className={`notification-item ${n.is_read ? 'read' : 'unread'}`}
+                            onClick={() => markNotificationRead(n.id)}
+                          >
+                            <p>{n.message}</p>
+                            <span className="notification-time">{new Date(n.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
               <span className="user-email">{user.email}</span>
+              <button 
+                className="btn btn-outline" 
+                style={{ marginLeft: '1rem', padding: '0.4rem 0.8rem', fontSize: '0.75rem' }}
+                onClick={() => setShowProfileModal(true)}
+              >
+                👤 Profile & Settings
+              </button>
+              {user.role === 'NGO' && !user.is_approved && (
+                <span className="approval-badge pending">Pending Approval</span>
+              )}
+              {user.role === 'NGO' && user.is_approved && (
+                <span className="approval-badge approved">Verified Partner</span>
+              )}
             </div>
           </div>
         </div>
+        {user.role === 'NGO' && !user.is_approved && (
+          <div className="alert-banner warning">
+            <span role="img" aria-label="warning">⚠️</span>
+            Your account is pending approval by an administrator. You can view the feed but cannot accept donations yet.
+          </div>
+        )}
       </header>
 
       {/* Tabs */}
       <div className="tab-container" style={{ display: 'flex', gap: '1rem', marginBottom: '1.5rem', borderBottom: '1px solid var(--surface-border)', paddingBottom: '1.5rem' }}>
-        <button 
-          className={`filter-btn ${activeTab === 'Active' ? 'active' : ''}`}
-          onClick={() => setActiveTab('Active')}
-        >
-          Active Tracker
-        </button>
-        <button 
-          className={`filter-btn ${activeTab === 'History' ? 'active' : ''}`}
-          onClick={() => setActiveTab('History')}
-        >
-          Past History
-        </button>
+        {user.role !== 'Admin' && (
+          <>
+            <button 
+              className={`filter-btn ${activeTab === 'Active' ? 'active' : ''}`}
+              onClick={() => setActiveTab('Active')}
+            >
+              Active Tracker
+            </button>
+            <button 
+              className={`filter-btn ${activeTab === 'History' ? 'active' : ''}`}
+              onClick={() => setActiveTab('History')}
+            >
+              Past History
+            </button>
+          </>
+        )}
+        {(user.role === 'NGO' || user.role === 'Receiver') && (
+          <button 
+            className={`filter-btn ${activeTab === 'Inventory' ? 'active' : ''}`}
+            onClick={() => setActiveTab('Inventory')}
+            style={{ border: '2px solid var(--primary)', color: 'var(--primary)' }}
+          >
+            📦 Virtual Pantry (In Stock)
+          </button>
+        )}
+        {user.role === 'Admin' && (
+          <button 
+            className={`filter-btn ${activeTab === 'Admin' ? 'active' : ''}`}
+            onClick={() => setActiveTab('Admin')}
+            style={{ border: '2px solid #6366f1', color: '#6366f1' }}
+          >
+            🛡️ Admin Panel
+          </button>
+        )}
       </div>
 
       {/* Global Filter Bar */}
@@ -255,8 +490,8 @@ export default function DashboardPage() {
                   </div>
 
                   <div className="input-group">
-                    <label>Description</label>
-                    <textarea name="description" className="input" required placeholder="Provide details about the condition, quantity, or specifics..." rows={3} />
+                    <label>Description <span className="required">*</span></label>
+                    <textarea name="description" className="input" required placeholder="Provide details about the condition, ingredients, quantity, or specifics..." rows={3} />
                   </div>
 
                   {/* Dynamic Category Specific Fields */}
@@ -271,7 +506,7 @@ export default function DashboardPage() {
                       <div className="flex-column gap-1">
                         <div className="grid-cols-2 gap-1-5">
                           <div className="input-group">
-                            <label>Quantity (units/lbs) <span className="required">*</span></label>
+                            <label>Quantity (units/kg) <span className="required">*</span></label>
                             <input type="number" name="quantity" className="input" required placeholder="10" min="1" />
                           </div>
                           <div className="input-group">
@@ -400,7 +635,35 @@ export default function DashboardPage() {
 
                   <div className="input-group">
                     <label>Pickup Address <span className="sublabel">({formCategory === 'Money' ? 'Not required for monetary donations' : 'Where items can be collected'})</span></label>
-                    <input name="pickup_address" className="input" defaultValue={user.address} required={formCategory !== 'Money'} disabled={formCategory === 'Money'} />
+                    <div className="autocomplete-container">
+                      <input 
+                        name="pickup_address" 
+                        className="input" 
+                        value={pickupAddress} 
+                        onChange={handleAddressChange}
+                        required={formCategory !== 'Money'} 
+                        disabled={formCategory === 'Money'} 
+                        autoComplete="off"
+                      />
+                      {isSearching && (
+                        <div className="suggestions-list">
+                          <div className="loading-suggestions">Searching locations...</div>
+                        </div>
+                      )}
+                      {!isSearching && suggestions.length > 0 && (
+                        <div className="suggestions-list">
+                          {suggestions.map((s, i) => (
+                            <div 
+                              key={i} 
+                              className="suggestion-item"
+                              onClick={() => selectSuggestion(s)}
+                            >
+                              {s.display_name}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="input-group">
@@ -488,87 +751,262 @@ export default function DashboardPage() {
           </>
         )}
 
-        {(user.role === "NGO" || user.role === "Receiver" || activeTab === "History") && (
+        {(user.role === "NGO" || user.role === "Receiver" || user.role === "Volunteer" || activeTab === "History" || activeTab === "Inventory") && (
           <div className="full-width-section">
-            <div className="content-grid">
-              {(user.role === "Donor" ? displayedDonations.filter(d => d.donor_id === user.id) : displayedDonations).map((d) => (
-                <div key={d.id} className="donation-card">
-                  <div className="card-image">
-                    {d.food_image_url ? (
-                      <img src={d.food_image_url} alt={d.food_type} />
-                    ) : (
-                      <div className="image-placeholder">No Image</div>
-                    )}
-                    <div className="category-badge" style={{ backgroundColor: getCategoryColor(d.category) }}>
-                      {d.category}
-                    </div>
-                  </div>
-                  
-                  <div className="card-body">
-                    <div className="card-top">
-                      <h3 className="item-title">{d.food_type}</h3>
-                      <span className={`status-badge ${d.status.toLowerCase().replace(' ', '-')}`}>{d.status}</span>
-                    </div>
-                    
-                    <p className="item-desc">{d.description}</p>
-                    
-                    <div className="item-meta">
-                      <div className="meta-row">
-                        <span className="meta-label">Quantity:</span>
-                        <span className="meta-value">{d.quantity_lbs || 'N/A'}</span>
-                      </div>
-                      <div className="meta-row">
-                        <span className="meta-label">Location:</span>
-                        <span className="meta-value truncate">{d.pickup_address}</span>
+            <h2 className="section-title" style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+              {activeTab === 'Active' ? '📦 Current Assignments' : activeTab === 'History' ? '📜 Past Activity' : '🏠 Virtual Pantry (In Stock)'}
+              <span style={{ fontSize: '0.9rem', fontWeight: '500', color: 'var(--text-dim)', background: '#f3f4f6', padding: '0.2rem 0.6rem', borderRadius: '1rem' }}>
+                {(user.role === "Donor" ? displayedDonations.filter(d => d.donor_id === user.id) : displayedDonations).length} items
+              </span>
+            </h2>
+            
+            <motion.div layout className="content-grid">
+              <AnimatePresence mode="popLayout">
+                {(user.role === "Donor" ? displayedDonations.filter(d => d.donor_id === user.id) : displayedDonations).map((d) => (
+                  <motion.div 
+                    key={d.id} 
+                    layout
+                    initial={{ opacity: 0, y: 20 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.95 }}
+                    whileHover={{ y: -8, transition: { duration: 0.2 } }}
+                    className="donation-card"
+                  >
+                    <div className="card-image">
+                      {d.food_image_url ? (
+                        <img src={d.food_image_url} alt={d.food_type} />
+                      ) : (
+                        <div className="image-placeholder">No Image</div>
+                      )}
+                      <div className="category-badge" style={{ backgroundColor: getCategoryColor(d.category) }}>
+                        {d.category}
                       </div>
                     </div>
+                    
+                    <div className="card-body">
+                      <div className="card-top">
+                        <div style={{ flex: 1 }}>
+                          <h3 className="item-title">{d.food_type}</h3>
+                          {d.category === 'Food' && d.status !== 'Completed' && (
+                            <div style={{ marginTop: '0.5rem' }}>
+                              <CountdownTimer expiryTime={d.expiry_time} />
+                            </div>
+                          )}
+                        </div>
+                        <span className={`status-badge ${d.status.toLowerCase().replace(' ', '-')}`}>{d.status}</span>
+                      </div>
+                      
+                      <p className="item-desc">{d.description}</p>
+                      
+                      <div className="item-meta">
+                        {(user.role === "Volunteer" || ((user.role === "NGO" || user.role === "Receiver") && d.status !== "Pending")) && (
+                          <>
+                            <MapComponent 
+                                donorCoords={[d.pickup_lat || 40.7128, d.pickup_lng || -74.0060]}
+                                receiverCoords={d.receiver_lat ? [d.receiver_lat, d.receiver_lng] : undefined}
+                                volunteerCoords={d.volunteer_lat ? [d.volunteer_lat, d.volunteer_lng] : undefined}
+                                donorName={d.donor_name}
+                                receiverName={d.receiver_name}
+                                volunteerName={d.volunteer_name}
+                            />
+                            {user.role === "Volunteer" && (
+                              <div className="flex gap-1" style={{ marginBottom: '1rem' }}>
+                                <a 
+                                  href={`https://www.google.com/maps/dir/?api=1&destination=${d.pickup_lat || 40.7128},${d.pickup_lng || -74.0060}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn btn-secondary flex-1 text-center"
+                                  style={{ fontSize: '0.85rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}
+                                >
+                                  📍 Navigate to Pickup
+                                </a>
+                                <a 
+                                  href={`https://www.google.com/maps/dir/?api=1&destination=${d.receiver_lat},${d.receiver_lng}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn btn-primary flex-1 text-center"
+                                  style={{ fontSize: '0.85rem', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}
+                                >
+                                  🚚 Navigate to Delivery
+                                </a>
+                              </div>
+                            )}
+                          </>
+                        )}
+                        <div className="meta-row">
+                          <span className="meta-label">Quantity:</span>
+                          <span className="meta-value">{d.quantity_kg || 'N/A'}</span>
+                        </div>
+                        <div className="meta-row">
+                          <span className="meta-label">Pickup:</span>
+                          <span className="meta-value truncate">{d.pickup_address}</span>
+                        </div>
+                        {d.receiver_address && (
+                          <div className="meta-row">
+                            <span className="meta-label">Deliver To:</span>
+                            <span className="meta-value truncate">{d.receiver_address} ({d.receiver_name})</span>
+                          </div>
+                        )}
+                        {d.volunteer_name && (
+                          <div className="meta-row" style={{ marginTop: '0.5rem', paddingTop: '0.5rem', borderTop: '1px solid #eee' }}>
+                            <span className="meta-label">Volunteer:</span>
+                            <span className="meta-value">{d.volunteer_name} ({d.volunteer_contact})</span>
+                          </div>
+                        )}
+                      </div>
 
-                    <div className="card-actions">
-                      {(user.role === "NGO" || user.role === "Receiver") && d.status === "Pending" && (
-                        <button className="btn btn-primary full-width" onClick={() => handleAcceptDonation(d.id)}>
-                          Accept & Assign
-                        </button>
-                      )}
-                      {user.role === "Volunteer" && d.status === "Accepted" && (
-                        <button className="btn btn-primary full-width" onClick={async () => {
-                          await fetch('/api/assignments', { 
-                              method: 'PUT', 
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({ donation_id: d.id, status: 'Picked Up'})
-                          });
-                          fetchDonations();
-                        }}>
-                          Mark as Picked Up
-                        </button>
-                      )}
-                      {user.role === "Volunteer" && (d.status === "In Transit" || d.status === "In Progress") && (
-                        <button className="btn btn-secondary full-width" onClick={async () => {
-                          await fetch('/api/assignments', { 
-                              method: 'PUT',
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({ donation_id: d.id, status: 'Delivered'})
-                          });
-                          fetchDonations();
-                        }}>
-                          Confirm Delivery
-                        </button>
-                      )}
-                      {(user.role === "NGO" || user.role === "Receiver") && d.status === "Delivered" && (
-                        <button className="btn btn-primary full-width" onClick={async () => {
-                          await fetch('/api/assignments', { 
-                              method: 'PUT',
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({ donation_id: d.id, status: 'Completed'})
-                          });
-                          fetchDonations();
-                        }}>
-                          Mark as Completed
-                        </button>
-                      )}
+                      <div className="card-actions">
+                        {user.role === "Admin" && d.role === "NGO" && !d.is_approved && (
+                          <button className="btn btn-secondary full-width" onClick={async () => {
+                             await fetch('/api/admin/approve', {
+                               method: 'POST',
+                               headers: { 'Content-Type': 'application/json' },
+                               body: JSON.stringify({ userId: d.donor_id, approved: true }) 
+                             });
+                             fetchDonations();
+                          }}>
+                            Approve Organization
+                          </button>
+                        )}
+                        {(user.role === "NGO" || user.role === "Receiver") && d.status === "Pending" && (
+                          <button 
+                            className={`btn btn-primary full-width ${!user.is_approved ? 'disabled' : ''}`} 
+                            onClick={() => user.is_approved ? handleAcceptDonation(d.id) : alert("Your account is pending approval.")}
+                            disabled={!user.is_approved}
+                          >
+                            {user.is_approved ? 'Accept & Assign' : 'Pending Approval'}
+                          </button>
+                        )}
+                         {user.role === "Volunteer" && d.status === "Accepted" && (
+                           <div className="flex-column gap-1" style={{ width: '100%' }}>
+                             <button className="btn btn-primary full-width" onClick={async () => {
+                               const res = await fetch('/api/assignments', { 
+                                   method: 'PUT', 
+                                   headers: { "Content-Type": "application/json" },
+                                   body: JSON.stringify({ donation_id: d.id, status: 'Picked Up', volunteer_id: user.id })
+                               });
+                               if (!res.ok) {
+                                 const err = await res.json();
+                                 alert(`Error: ${err.error}`);
+                               }
+                               fetchDonations();
+                             }}>
+                               Mark as Picked Up
+                             </button>
+                             <button 
+                               className="btn btn-outline full-width" 
+                               style={{ color: '#b91c1c', border: '1px solid #fee2e2' }}
+                               onClick={async () => {
+                                 if(confirm("Decline this assignment? It will return to the dashboard for other volunteers.")) {
+                                   await fetch('/api/assignments', { 
+                                       method: 'PUT', 
+                                       headers: { "Content-Type": "application/json" },
+                                       body: JSON.stringify({ donation_id: d.id, status: 'Dropped' })
+                                   });
+                                   fetchDonations();
+                                 }
+                               }}
+                             >
+                               ✖ Decline Assignment
+                             </button>
+                           </div>
+                         )}
+                        {user.role === "Volunteer" && (d.status === "In Transit" || d.status === "In Progress") && (
+                          <form onSubmit={async (e) => {
+                            e.preventDefault();
+                            const fd = new FormData(e.currentTarget);
+                            fd.append('donation_id', d.id.toString());
+                            fd.append('status', 'Delivered');
+                            fd.append('volunteer_id', user.id.toString());
+                             const res = await fetch('/api/assignments', { 
+                                 method: 'PUT',
+                                 body: fd
+                             });
+                             if (!res.ok) {
+                               const err = await res.json();
+                               alert(`Error: ${err.error}`);
+                             }
+                             fetchDonations();
+                          }} className="flex-column gap-1" style={{ width: '100%' }}>
+                            <div className="input-group" style={{ marginBottom: '0.5rem' }}>
+                              <label style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>Upload Delivery Proof <span className="required">*</span></label>
+                              <input type="file" name="proof_image" accept="image/*" required className="input file-input" style={{ padding: '0.5rem' }} />
+                            </div>
+                            <button type="submit" className="btn btn-secondary full-width">
+                              Confirm Delivery & Upload Proof
+                            </button>
+                            <button 
+                              type="button" 
+                              className="btn btn-outline full-width" 
+                              style={{ marginTop: '0.5rem', color: '#b91c1c', border: '1px solid #fee2e2', background: 'transparent' }}
+                              onClick={async () => {
+                                if(confirm("Are you sure you want to drop this task? It will be available for other volunteers.")) {
+                                  await fetch('/api/assignments', { 
+                                      method: 'PUT', 
+                                      headers: { "Content-Type": "application/json" },
+                                      body: JSON.stringify({ donation_id: d.id, status: 'Dropped' })
+                                  });
+                                  fetchDonations();
+                                }
+                              }}
+                            >
+                              ✖ Drop Task
+                            </button>
+                          </form>
+                        )}
+                        {(user.role === "NGO" || user.role === "Receiver") && d.status === "Delivered" && (
+                          <button className="btn btn-primary full-width" onClick={async () => {
+                            await fetch('/api/assignments', { 
+                                method: 'PUT',
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({ donation_id: d.id, status: 'Completed'})
+                            });
+                            confetti({
+                              particleCount: 150,
+                              spread: 70,
+                              origin: { y: 0.6 },
+                              colors: ['#10b981', '#3b82f6', '#f59e0b']
+                            });
+                            fetchDonations();
+                          }}>
+                            Mark as Completed
+                          </button>
+                        )}
+                        {(user.role === "NGO" || user.role === "Receiver") && d.status === "Completed" && d.dispute_status === "None" && (
+                          <div style={{ marginTop: '1rem', borderTop: '1px solid #eee', paddingTop: '1rem' }}>
+                            <button 
+                              className="btn btn-outline full-width" 
+                              style={{ color: '#b91c1c', borderColor: '#fee2e2', fontSize: '0.8rem' }}
+                              onClick={() => {
+                                const reason = prompt("Describe the issue (e.g., Damaged, Spoiled, Incorrect Quantity):");
+                                if (reason) {
+                                  fetch('/api/assignments/dispute', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ donation_id: d.id, reason })
+                                  }).then(() => {
+                                    alert("Report submitted. An admin will review this.");
+                                    fetchDonations();
+                                  });
+                                }
+                              }}
+                            >
+                              🚩 Report Issue / Dispute
+                            </button>
+                          </div>
+                        )}
+                        {d.dispute_status === "Pending" && (
+                          <div style={{ marginTop: '1rem', padding: '0.75rem', background: '#fffbeb', borderRadius: '0.75rem', border: '1px solid #fde68a' }}>
+                            <p style={{ margin: 0, fontSize: '0.75rem', color: '#92400e', fontWeight: 600 }}>
+                              ⚠️ Dispute Pending: {d.dispute_reason}
+                            </p>
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                </div>
-              ))}
+                  </motion.div>
+                ))}
+              </AnimatePresence>
               {(user.role === "Donor" ? displayedDonations.filter(d => d.donor_id === user.id) : displayedDonations).length === 0 && (
                 <div className="empty-state-large">
                   <div className="empty-icon">🌱</div>
@@ -576,12 +1014,231 @@ export default function DashboardPage() {
                   <p>Check back later or adjust your filters.</p>
                 </div>
               )}
+            </motion.div>
+          </div>
+        )}
+        {user.role === 'Admin' && activeTab === 'Admin' && (
+          <div className="full-width-section">
+            <h2 className="section-title">🛡️ User Management & Approval</h2>
+            <div className="admin-table-container">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>Name / Org</th>
+                    <th>Role</th>
+                    <th>Location / Address</th>
+                    <th>Credentials / ID</th>
+                    <th>Approval Status</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {allUsers.map(u => (
+                    <tr key={u.id}>
+                      <td><strong>{u.name}</strong><br/><span style={{fontSize: '0.7rem', color: 'var(--text-dim)'}}>{u.email}</span></td>
+                      <td><span className="role-chip">{u.role}</span></td>
+                      <td style={{ maxWidth: '200px', fontSize: '0.8rem' }}>{u.address || 'N/A'}</td>
+                      <td>
+                        {u.proof_file_url ? (
+                          <a href={u.proof_file_url} target="_blank" rel="noopener noreferrer" className="link-text">
+                            📄 View ID Proof
+                          </a>
+                        ) : (
+                          <span style={{ color: '#9ca3af' }}>No ID Uploaded</span>
+                        )}
+                      </td>
+                      <td>
+                        {u.is_approved ? (
+                          <span className="status-badge delivered">Verified</span>
+                        ) : (
+                          <span className="status-badge pending">Pending Approval</span>
+                        )}
+                      </td>
+                      <td>
+                        {u.role === 'NGO' || u.role === 'Receiver' ? (
+                          <button 
+                            className={`btn ${u.is_approved ? 'btn-outline' : 'btn-primary'}`}
+                            style={{ fontSize: '0.75rem', padding: '0.4rem 0.8rem', whiteSpace: 'nowrap' }}
+                            onClick={async (e) => {
+                              e.preventDefault();
+                              await fetch('/api/admin/approve', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ userId: u.id, approved: !u.is_approved })
+                              });
+                              await fetchAllUsers();
+                            }}
+                          >
+                            {u.is_approved ? 'Revoke Approval' : 'Approve Organization'}
+                          </button>
+                        ) : (
+                          <span style={{ color: '#9ca3af', fontSize: '0.75rem' }}>Auto-Approved</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
         )}
       </div>
 
+        <AnimatePresence>
+          {showProfileModal && (
+            <div className="modal-overlay" onClick={() => setShowProfileModal(false)}>
+              <motion.div 
+                initial={{ opacity: 0, scale: 0.9 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.9 }}
+                className="modal-content profile-modal"
+                onClick={e => e.stopPropagation()}
+                style={{ position: 'relative' }}
+              >
+                <div className="modal-header" style={{ marginBottom: '1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h2 style={{ fontSize: '1.5rem', fontWeight: 800 }}>⚙️ Operational Settings</h2>
+                  <button onClick={() => setShowProfileModal(false)} style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '1.5rem' }}>✖</button>
+                </div>
+                <form onSubmit={handleUpdateProfile}>
+                  <div className="form-grid" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+                    <div className="input-group">
+                      <label style={{ display: 'block', marginBottom: '0.25rem', fontWeight: 700 }}>Name / Organization</label>
+                      <input type="text" className="input" value={user.name} disabled style={{ background: '#f9fafb' }} />
+                    </div>
+                    <div className="input-group">
+                      <label style={{ display: 'block', marginBottom: '0.25rem', fontWeight: 700 }}>Account Role</label>
+                      <input type="text" className="input" value={user.role} disabled style={{ background: '#f9fafb' }} />
+                    </div>
+                    <div className="input-group">
+                      <label style={{ display: 'block', marginBottom: '0.25rem', fontWeight: 700 }}>Primary Address</label>
+                      <input type="text" className="input" value={user.address} disabled style={{ background: '#f9fafb' }} />
+                    </div>
+                    {(user.role === 'NGO' || user.role === 'Receiver' || user.role === 'Donor') && (
+                      <div className="input-group">
+                        <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 700 }}>Operating Hours</label>
+                        <div className="flex gap-1" style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                          <input 
+                            type="time" 
+                            className="input" 
+                            value={profileData.operating_hours.open}
+                            onChange={e => setProfileData({...profileData, operating_hours: {...profileData.operating_hours, open: e.target.value}})}
+                          />
+                          <span style={{color: 'var(--text-dim)'}}>to</span>
+                          <input 
+                            type="time" 
+                            className="input" 
+                            value={profileData.operating_hours.close}
+                            onChange={e => setProfileData({...profileData, operating_hours: {...profileData.operating_hours, close: e.target.value}})}
+                          />
+                        </div>
+                      </div>
+                    )}
+                    {user.role === 'Volunteer' && (
+                      <>
+                        <div className="input-group">
+                          <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 700 }}>Max Carrying Capacity (kg)</label>
+                          <input 
+                            type="number" 
+                            className="input" 
+                            value={profileData.capacity}
+                            onChange={e => setProfileData({...profileData, capacity: parseFloat(e.target.value)})}
+                          />
+                        </div>
+                        <div className="input-group">
+                          <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 700 }}>Vehicle Type</label>
+                          <select 
+                            className="input" 
+                            value={profileData.vehicle_type}
+                            onChange={e => setProfileData({...profileData, vehicle_type: e.target.value})}
+                          >
+                            <option>Bicycle</option>
+                            <option>Motorcycle</option>
+                            <option>Sedan</option>
+                            <option>Van</option>
+                            <option>Truck</option>
+                          </select>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  <div className="modal-actions" style={{ marginTop: '2rem' }}>
+                    <button type="submit" className="btn btn-primary full-width">Save Settings</button>
+                  </div>
+                </form>
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>
+
       <style jsx>{`
+        .admin-table-container {
+          background: white;
+          border-radius: 2rem;
+          overflow: hidden;
+          box-shadow: var(--card-shadow);
+          border: 1px solid var(--surface-border);
+        }
+        .admin-table {
+          width: 100%;
+          border-collapse: collapse;
+          font-size: 0.9rem;
+        }
+        .admin-table th {
+          background: #f9fafb;
+          padding: 1rem 1.5rem;
+          text-align: left;
+          font-weight: 800;
+          color: var(--text-dim);
+          border-bottom: 2px solid var(--surface-border);
+        }
+        .admin-table td {
+          padding: 1.25rem 1.5rem;
+          border-bottom: 1px solid #f3f4f6;
+        }
+        .role-chip {
+          background: #eef2ff;
+          color: #4338ca;
+          padding: 0.2rem 0.6rem;
+          border-radius: 0.5rem;
+          font-weight: 700;
+          font-size: 0.75rem;
+        }
+        .link-text {
+          color: var(--primary);
+          font-weight: 600;
+          text-decoration: none;
+          font-size: 0.8rem;
+          display: inline-flex;
+          align-items: center;
+          gap: 0.25rem;
+        }
+        .link-text:hover {
+          text-decoration: underline;
+        }
+
+        .modal-overlay {
+          position: fixed;
+          top: 0;
+          left: 0;
+          right: 0;
+          bottom: 0;
+          background: rgba(0,0,0,0.5);
+          backdrop-filter: blur(8px);
+          z-index: 2000;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 1rem;
+        }
+        .profile-modal {
+          max-width: 500px;
+          width: 100%;
+          background: white;
+          border-radius: 2rem;
+          padding: 2.5rem;
+          box-shadow: 0 25px 50px -12px rgba(0,0,0,0.25);
+        }
+
         .dashboard-container {
           max-width: 1400px;
           margin: 0 auto;
@@ -891,6 +1548,103 @@ export default function DashboardPage() {
           gap: 1rem;
         }
 
+        .notification-wrapper {
+          position: relative;
+          margin-right: 1.5rem;
+        }
+        .notification-bell {
+          background: #f3f4f6;
+          border: none;
+          width: 40px;
+          height: 40px;
+          border-radius: 50%;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          position: relative;
+          font-size: 1.2rem;
+          transition: all 0.2s ease;
+        }
+        .notification-bell:hover { background: #e5e7eb; transform: scale(1.05); }
+        .notification-count {
+          position: absolute;
+          top: -2px;
+          right: -2px;
+          background: #ef4444;
+          color: white;
+          font-size: 0.65rem;
+          min-width: 18px;
+          height: 18px;
+          padding: 0 4px;
+          border-radius: 10px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-weight: 700;
+          border: 2px solid white;
+        }
+        .notification-dropdown {
+          position: absolute;
+          top: calc(100% + 10px);
+          right: 0;
+          width: 320px;
+          background: white;
+          border-radius: 1.25rem;
+          box-shadow: 0 10px 25px -5px rgba(0,0,0,0.1);
+          border: 1px solid var(--surface-border);
+          z-index: 1000;
+          overflow: hidden;
+        }
+        .dropdown-header { padding: 1rem; border-bottom: 1px solid var(--surface-border); background: #f9fafb; }
+        .dropdown-header h3 { font-size: 0.9rem; font-weight: 800; margin: 0; }
+        .dropdown-list { max-height: 400px; overflow-y: auto; }
+        .notification-item {
+          padding: 1rem;
+          border-bottom: 1px solid #f3f4f6;
+          cursor: pointer;
+          transition: background 0.2s ease;
+        }
+        .notification-item:hover { background: #f9fafb; }
+        .notification-item.unread { border-left: 3px solid var(--primary); background: #f0fdf4; }
+        .notification-item p { font-size: 0.85rem; margin: 0 0 0.25rem; line-height: 1.4; color: var(--text-active); }
+        .notification-time { font-size: 0.7rem; color: var(--text-dim); }
+
+        .approval-badge {
+          font-size: 0.65rem;
+          padding: 0.2rem 0.6rem;
+          border-radius: 1rem;
+          font-weight: 700;
+          margin-left: 0.5rem;
+          vertical-align: middle;
+        }
+        .approval-badge.pending { background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; }
+        .approval-badge.approved { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }
+
+        .alert-banner {
+          margin: 1rem 2rem 0;
+          padding: 1rem 1.5rem;
+          border-radius: 1rem;
+          font-size: 0.9rem;
+          font-weight: 600;
+          display: flex;
+          align-items: center;
+          gap: 0.75rem;
+          animation: slideIn 0.3s ease;
+        }
+        .alert-banner.warning { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
+
+        @keyframes slideIn {
+          from { opacity: 0; transform: translateY(-10px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+
+        .btn.disabled {
+          opacity: 0.6;
+          cursor: not-allowed;
+          filter: grayscale(1);
+        }
+
         .activity-item {
           background: white;
           padding: 1.25rem;
@@ -946,6 +1700,24 @@ export default function DashboardPage() {
         .status-tag.pending { background: #fff7ed; color: #9a3412; }
         .status-tag.delivered { background: #f0fdf4; color: #166534; }
         .status-tag.accepted { background: #eff6ff; color: #1e40af; }
+        .status-tag.expired { background: #fef2f2; color: #991b1b; }
+        .status-tag.cancelled { background: #f4f4f5; color: #52525b; }
+
+        .status-badge {
+          padding: 0.35rem 0.85rem;
+          border-radius: 999px;
+          font-size: 0.75rem;
+          font-weight: 700;
+          border: 1px solid transparent;
+        }
+        .status-badge.pending { background: #fff7ed; color: #9a3412; border-color: #ffedd5; }
+        .status-badge.accepted { background: #eff6ff; color: #1e40af; border-color: #dbeafe; }
+        .status-badge.in-progress { background: #fefce8; color: #854d0e; border-color: #fef9c3; }
+        .status-badge.in-transit { background: #fdf4ff; color: #86198f; border-color: #fae8ff; }
+        .status-badge.delivered { background: #f0fdf4; color: #166534; border-color: #dcfce7; }
+        .status-badge.completed { background: #f0fdf4; color: #166534; border-color: #dcfce7; }
+        .status-badge.expired { background: #fef2f2; color: #991b1b; border-color: #fee2e2; }
+        .status-badge.cancelled { background: #f4f4f5; color: #52525b; border-color: #e4e4e7; }
 
         .content-grid {
           display: grid;
@@ -970,14 +1742,30 @@ export default function DashboardPage() {
         }
 
         .card-image {
-          height: 200px;
+          aspect-ratio: 16 / 9;
+          height: auto;
           position: relative;
+          background: #f3f4f6;
         }
 
         .card-image img {
           width: 100%;
           height: 100%;
           object-fit: cover;
+        }
+
+        .image-placeholder {
+          width: 100%;
+          height: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          background: linear-gradient(135deg, #f3f4f6 0%, #e5e7eb 100%);
+          color: var(--text-dim);
+          font-weight: 700;
+          font-size: 0.9rem;
+          letter-spacing: 0.05em;
+          text-transform: uppercase;
         }
 
         .category-badge {
@@ -1071,6 +1859,10 @@ export default function DashboardPage() {
           .dashboard-container { padding: 1rem; }
           .grid-cols-2 { grid-template-columns: 1fr; }
         }
+        .flex { display: flex; }
+        .gap-1 { gap: 1rem; }
+        .flex-1 { flex: 1; }
+        .text-center { text-align: center; }
       `}</style>
     </div>
   );

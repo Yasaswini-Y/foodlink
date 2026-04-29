@@ -59,11 +59,12 @@ export async function POST(request: Request) {
     const password_hash = await bcrypt.hash(password, salt);
 
     try {
+        const isApproved = (role === 'NGO' || role === 'Receiver') ? 0 : 1;
         const stmt = db.prepare(`
-            INSERT INTO users (name, email, password_hash, proof_file_url, role, contact, address, lat, lng, registration_agreement)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO users (name, email, password_hash, proof_file_url, role, contact, address, lat, lng, registration_agreement, is_approved)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
-        const result = stmt.run(name, email, password_hash, proof_file_url, role, contact, address, null, null, agreement ? 1 : 0);
+        const result = stmt.run(name, email, password_hash, proof_file_url, role, contact, address, null, null, agreement ? 1 : 0, isApproved);
         
         return NextResponse.json({ message: 'Registration successful', userId: result.lastInsertRowid }, { status: 201 });
     } catch (dbError: any) {
